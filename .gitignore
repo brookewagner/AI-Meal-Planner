@@ -21,3 +21,8 @@ venv/
 
 # Testing and cache files
 .pytest_cache/
+
+# Generated embeddings and local logs
+data/embedding_cache.json
+logs/
+.venv-old/
