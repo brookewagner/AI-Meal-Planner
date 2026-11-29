@@ -1,9 +1,8 @@
-import traceback
-
 import streamlit as st
 
 from src.pipeline import process_request
 from src.retrieval import get_last_candidates, get_last_source, reset_last
+from src.recipe_search import search_recipes, load_recipes
 from src.meal_planner import (
     add_meal,
     remove_meal,
@@ -17,6 +16,7 @@ st.set_page_config(
     layout="centered"
 )
 
+
 # Session data
 if "meal_plan" not in st.session_state:
     st.session_state.meal_plan = {}
@@ -27,72 +27,67 @@ if "pantry" not in st.session_state:
 if "recommendations" not in st.session_state:
     st.session_state.recommendations = []
 
-if "message" not in st.session_state:
-    st.session_state.message = ""
+if "ai_recommendations" not in st.session_state:
+    st.session_state.ai_recommendations = None
 
-if "source" not in st.session_state:
-    st.session_state.source = None
+if "ai_details" not in st.session_state:
+    st.session_state.ai_details = {}
+
+if "ai_source" not in st.session_state:
+    st.session_state.ai_source = None
 
 
-def find_recipes(pantry_input, diet, max_time):
-    """Run the AI pipeline and return recipes in the format the cards below use."""
+days = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday"
+]
 
-    request = (
-        f"My pantry contains: {pantry_input.strip()}. "
-        f"Diet: {diet}. "
-        f"Maximum cooking time: {max_time} minutes."
-    )
 
-    reset_last()
+# Load recipes
+recipes = load_recipes()
 
-    try:
-        with st.spinner("Finding recipes... this can take up to 20 seconds."):
-            response = process_request(request)
-    except Exception:
-        traceback.print_exc()
-        st.error("Sorry, something went wrong while finding recipes.")
-        return [], "", None
-
-    details = {
-        candidate["id"]: candidate
-        for candidate in get_last_candidates()
-    }
-
-    recipes = []
-
-    for suggestion in response.suggestions:
-
-        detail = details.get(suggestion.recipe_id, {})
-
-        recipes.append({
-            "id": suggestion.recipe_id,
-            "name": suggestion.title,
-            "score": min(detail.get("pantry_score", 0), 1.0),
-            "available": suggestion.available_ingredients,
-            "missing": suggestion.missing_ingredients,
-            "cook_time": detail.get("cook_time", "?"),
-            "explanation": suggestion.explanation,
-        })
-
-    return recipes, response.message, get_last_source()
+recipe_lookup = {
+    recipe["id"]: recipe
+    for recipe in recipes
+}
 
 
 st.title("🍽️ AI Meal Planner")
-st.write("Find meals using ingredients you already have!")
-
-# Pantry input
-pantry_input = st.text_area(
-    "What's in your pantry?",
-    placeholder="eggs, cheese, spinach, rice"
+st.write(
+    "Discover recipes, plan your weekly meals, "
+    "and generate a grocery list!"
 )
 
-# Dietary preference
+
+# Pantry input
+st.header("🥕 My Pantry")
+
+pantry_input = st.text_area(
+    "What ingredients do you have?",
+    placeholder="eggs, cheese, spinach, rice",
+    key="pantry_input"
+)
+
+st.session_state.pantry = [
+    item.strip().lower()
+    for item in pantry_input.split(",")
+    if item.strip()
+]
+
+
+# Dietary preferences
+st.subheader("Meal Preferences")
+
 diet = st.selectbox(
     "Dietary Preference",
     ["any", "vegetarian", "vegan"]
 )
 
-# Cooking time
 max_time = st.slider(
     "Maximum Cooking Time (minutes)",
     min_value=5,
@@ -101,56 +96,66 @@ max_time = st.slider(
     step=5
 )
 
-# Find recipes
-if st.button("Find Recipes", type="primary"):
+st.caption(
+    "These preferences apply to both recipe search "
+    "and AI recommendations."
+)
 
-    pantry = [
-        item.strip().lower()
-        for item in pantry_input.split(",")
-        if item.strip()
-    ]
 
-    st.session_state.pantry = pantry
+# Original recipe search
+st.divider()
+st.header("🔎 Recipe Search")
 
-    if not pantry:
+st.write(
+    "Find recipes using the ingredients "
+    "you already have."
+)
+
+if st.button("Find Recipes"):
+
+    if not st.session_state.pantry:
         st.session_state.recommendations = []
         st.warning("Please enter at least one ingredient.")
-    else:
-        (
-            st.session_state.recommendations,
-            st.session_state.message,
-            st.session_state.source
-        ) = find_recipes(pantry_input, diet, max_time)
 
-# Display recommendations
+    else:
+        st.session_state.recommendations = search_recipes(
+            st.session_state.pantry,
+            diet=diet,
+            max_time=max_time
+        )
+
+
+# Display original recommendations
 recommendations = st.session_state.recommendations
 
 if recommendations:
 
     st.subheader("Recommended Recipes")
 
-    if st.session_state.source == "local":
-        st.warning(
-            "The recipe server was not used, so these come from "
-            "the built-in sample recipes."
-        )
-
-    days = [
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday"
-    ]
-
     for recipe in recommendations[:5]:
+
+        # Verify recipe still matches selected preferences
+        stored_recipe = recipe_lookup.get(recipe["id"])
+
+        if stored_recipe is None:
+            continue
+
+        if stored_recipe["cook_time"] > max_time:
+            continue
+
+        recipe_diet = stored_recipe["diet"]
+
+        if diet == "vegan" and recipe_diet != "vegan":
+            continue
+
+        if diet == "vegetarian" and recipe_diet not in (
+            "vegetarian",
+            "vegan"
+        ):
+            continue
 
         with st.container(border=True):
             st.subheader(recipe["name"])
-
-            st.write(recipe["explanation"])
 
             st.progress(recipe["score"])
 
@@ -176,14 +181,12 @@ if recommendations:
                 )
             )
 
-            # Select meal day
             day = st.selectbox(
                 "Add to which day?",
                 days,
                 key=f"day_{recipe['id']}"
             )
 
-            # Add selected meal
             if st.button(
                 "Add to Meal Plan",
                 key=f"add_{recipe['id']}"
@@ -194,27 +197,188 @@ if recommendations:
                     recipe
                 )
 
-                st.success(
-                    f"{recipe['name']} added to {day}!"
+                st.rerun()
+
+
+# AI recipe assistant
+st.divider()
+st.header("🤖 AI Recipe Assistant")
+
+st.write(
+    "Your pantry and meal preferences are included automatically. "
+    "Just describe what you'd like to cook!"
+)
+
+user_request = st.text_area(
+    "What would you like to make?",
+    placeholder="I want a quick breakfast with lots of protein.",
+    height=100
+)
+
+
+# Generate AI recommendations
+if st.button("Find AI Recipes", type="primary"):
+
+    if not user_request.strip():
+        st.warning("Please enter a meal request first.")
+
+    else:
+        pantry = st.session_state.pantry
+
+        if pantry:
+            pantry_context = (
+                "The ingredients I currently have in my pantry "
+                "are: " + ", ".join(pantry) + "."
+            )
+        else:
+            pantry_context = (
+                "I have not specified any pantry ingredients."
+            )
+
+        # Include selected preferences in the AI request
+        preference_context = (
+            f"My selected dietary preference is: {diet}. "
+            f"My maximum cooking time is {max_time} minutes. "
+            "These selected preferences are required limits."
+        )
+
+        full_request = (
+            pantry_context
+            + "\n"
+            + preference_context
+            + "\nMy meal request: "
+            + user_request
+        )
+
+        reset_last()
+
+        with st.spinner(
+            "Finding AI recipes for you... this can take up to 20 seconds."
+        ):
+            try:
+                st.session_state.ai_recommendations = (
+                    process_request(full_request)
                 )
 
-elif st.session_state.pantry:
-    st.info(st.session_state.message or "No matching recipes found.")
+                # Cook time, diet and source of the recipes that were considered
+                st.session_state.ai_details = {
+                    candidate["id"]: candidate
+                    for candidate in get_last_candidates()
+                }
+                st.session_state.ai_source = get_last_source()
+
+            except Exception as error:
+                st.session_state.ai_recommendations = None
+                st.session_state.ai_details = {}
+                st.session_state.ai_source = None
+
+                st.error(
+                    f"Unable to generate recipes: {error}"
+                )
+
+
+# Filter AI recommendations against selected preferences
+result = st.session_state.ai_recommendations
+
+if result is not None:
+
+    st.write(result.message)
+
+    if st.session_state.ai_source == "local":
+        st.warning(
+            "The recipe server was not used, so these come from "
+            "the built-in sample recipes."
+        )
+
+    valid_suggestions = []
+
+    for recipe in result.suggestions:
+
+        stored_recipe = (
+            st.session_state.ai_details.get(recipe.recipe_id)
+            or recipe_lookup.get(recipe.recipe_id)
+        )
+
+        if stored_recipe is None:
+            continue
+
+        if stored_recipe["cook_time"] > max_time:
+            continue
+
+        recipe_diet = stored_recipe["diet"]
+
+        if diet == "vegan" and recipe_diet != "vegan":
+            continue
+
+        if diet == "vegetarian" and recipe_diet not in (
+            "vegetarian",
+            "vegan"
+        ):
+            continue
+
+        valid_suggestions.append(recipe)
+
+    if not valid_suggestions:
+        st.info(
+            "No recipes matched your request and selected preferences."
+        )
+
+    # Display verified AI recommendations
+    for recipe in valid_suggestions:
+
+        with st.container(border=True):
+            st.subheader(recipe.title)
+            st.write(recipe.explanation)
+
+            if recipe.available_ingredients:
+                st.success(
+                    "Available: "
+                    + ", ".join(recipe.available_ingredients)
+                )
+
+            if recipe.missing_ingredients:
+                st.warning(
+                    "Missing: "
+                    + ", ".join(recipe.missing_ingredients)
+                )
+
+            if recipe.substitutions:
+                st.write("**Suggested Substitutions:**")
+
+                for substitution in recipe.substitutions:
+                    st.write(f"- {substitution}")
+
+            ai_day = st.selectbox(
+                "Add to which day?",
+                days,
+                key=f"ai_day_{recipe.recipe_id}"
+            )
+
+            if st.button(
+                "Add to Meal Plan",
+                key=f"ai_add_{recipe.recipe_id}"
+            ):
+                add_meal(
+                    st.session_state.meal_plan,
+                    ai_day,
+                    {
+                        "id": recipe.recipe_id,
+                        "name": recipe.title,
+                        "cook_time": stored_recipe["cook_time"],
+                        "ingredients": (
+                            recipe.available_ingredients
+                            + recipe.missing_ingredients
+                        ),
+                        "missing": recipe.missing_ingredients,
+                    }
+                )
+
+                st.rerun()
 
 
 # Weekly meal plan
 st.divider()
 st.header("📅 My Weekly Meal Plan")
-
-days = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday"
-]
 
 if not st.session_state.meal_plan:
     st.info("Your meal plan is empty.")
@@ -241,6 +405,7 @@ else:
                     st.session_state.meal_plan,
                     day
                 )
+
                 st.rerun()
 
 
@@ -269,8 +434,12 @@ else:
         )
 
 
+# Disclaimer
+st.divider()
+
 st.caption(
-    "Prototype: Recipes come from a recipe database and are chosen by an AI model. "
-    "Allergy checks use ingredient names only and are not guaranteed, "
-    "so always check labels."
+    "AI Meal Planner prototype: Recipes come from a recipe database "
+    "and are chosen by an AI model. Diet labels and ingredient lists "
+    "are estimated and can be incomplete. Allergy safety is not "
+    "guaranteed. Always verify ingredients for dietary restrictions."
 )
