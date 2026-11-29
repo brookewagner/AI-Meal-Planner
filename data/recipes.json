@@ -5,34 +5,39 @@
     "name": "Cheese Omelette",
     "ingredients": ["eggs", "cheese", "butter"],
     "cook_time": 10,
-    "diet": "vegetarian"
+    "diet": "vegetarian",
+    "meal_type": ["breakfast"]
   },
   {
     "id": 2,
     "name": "Spinach Scramble",
     "ingredients": ["eggs", "spinach", "milk"],
     "cook_time": 10,
-    "diet": "vegetarian"
+    "diet": "vegetarian",
+    "meal_type": ["breakfast"]
   },
   {
     "id": 3,
     "name": "Chicken and Rice",
     "ingredients": ["chicken", "rice", "garlic"],
     "cook_time": 30,
-    "diet": "regular"
+    "diet": "regular",
+    "meal_type": ["lunch", "dinner"]
   },
   {
     "id": 4,
     "name": "Vegetable Fried Rice",
     "ingredients": ["rice", "carrots", "peas", "soy sauce"],
     "cook_time": 20,
-    "diet": "vegan"
+    "diet": "vegan",
+    "meal_type": ["lunch", "dinner"]
   },
   {
     "id": 5,
     "name": "Cheesy Pasta",
     "ingredients": ["pasta", "cheese", "milk"],
     "cook_time": 20,
-    "diet": "vegetarian"
+    "diet": "vegetarian",
+    "meal_type": ["lunch", "dinner"]
   }
 ]
