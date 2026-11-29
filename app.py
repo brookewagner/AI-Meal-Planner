@@ -1,7 +1,9 @@
+import traceback
 
 import streamlit as st
 
-from src.recipe_search import search_recipes, load_recipes
+from src.pipeline import process_request
+from src.retrieval import get_last_candidates, get_last_source, reset_last
 from src.meal_planner import (
     add_meal,
     remove_meal,
@@ -24,6 +26,55 @@ if "pantry" not in st.session_state:
 
 if "recommendations" not in st.session_state:
     st.session_state.recommendations = []
+
+if "message" not in st.session_state:
+    st.session_state.message = ""
+
+if "source" not in st.session_state:
+    st.session_state.source = None
+
+
+def find_recipes(pantry_input, diet, max_time):
+    """Run the AI pipeline and return recipes in the format the cards below use."""
+
+    request = (
+        f"My pantry contains: {pantry_input.strip()}. "
+        f"Diet: {diet}. "
+        f"Maximum cooking time: {max_time} minutes."
+    )
+
+    reset_last()
+
+    try:
+        with st.spinner("Finding recipes... this can take up to 20 seconds."):
+            response = process_request(request)
+    except Exception:
+        traceback.print_exc()
+        st.error("Sorry, something went wrong while finding recipes.")
+        return [], "", None
+
+    details = {
+        candidate["id"]: candidate
+        for candidate in get_last_candidates()
+    }
+
+    recipes = []
+
+    for suggestion in response.suggestions:
+
+        detail = details.get(suggestion.recipe_id, {})
+
+        recipes.append({
+            "id": suggestion.recipe_id,
+            "name": suggestion.title,
+            "score": min(detail.get("pantry_score", 0), 1.0),
+            "available": suggestion.available_ingredients,
+            "missing": suggestion.missing_ingredients,
+            "cook_time": detail.get("cook_time", "?"),
+            "explanation": suggestion.explanation,
+        })
+
+    return recipes, response.message, get_last_source()
 
 
 st.title("🍽️ AI Meal Planner")
@@ -65,11 +116,11 @@ if st.button("Find Recipes", type="primary"):
         st.session_state.recommendations = []
         st.warning("Please enter at least one ingredient.")
     else:
-        st.session_state.recommendations = search_recipes(
-            pantry,
-            diet=diet,
-            max_time=max_time
-        )
+        (
+            st.session_state.recommendations,
+            st.session_state.message,
+            st.session_state.source
+        ) = find_recipes(pantry_input, diet, max_time)
 
 # Display recommendations
 recommendations = st.session_state.recommendations
@@ -77,6 +128,12 @@ recommendations = st.session_state.recommendations
 if recommendations:
 
     st.subheader("Recommended Recipes")
+
+    if st.session_state.source == "local":
+        st.warning(
+            "The recipe server was not used, so these come from "
+            "the built-in sample recipes."
+        )
 
     days = [
         "Monday",
@@ -92,6 +149,8 @@ if recommendations:
 
         with st.container(border=True):
             st.subheader(recipe["name"])
+
+            st.write(recipe["explanation"])
 
             st.progress(recipe["score"])
 
@@ -132,7 +191,7 @@ if recommendations:
                 add_meal(
                     st.session_state.meal_plan,
                     day,
-                    recipe["id"]
+                    recipe
                 )
 
                 st.success(
@@ -140,19 +199,12 @@ if recommendations:
                 )
 
 elif st.session_state.pantry:
-    st.info("No matching recipes found.")
+    st.info(st.session_state.message or "No matching recipes found.")
 
 
 # Weekly meal plan
 st.divider()
 st.header("📅 My Weekly Meal Plan")
-
-recipes = load_recipes()
-
-recipe_lookup = {
-    recipe["id"]: recipe
-    for recipe in recipes
-}
 
 days = [
     "Monday",
@@ -173,11 +225,7 @@ else:
         if day not in st.session_state.meal_plan:
             continue
 
-        recipe_id = st.session_state.meal_plan[day]
-        recipe = recipe_lookup.get(recipe_id)
-
-        if recipe is None:
-            continue
+        recipe = st.session_state.meal_plan[day]
 
         col1, col2 = st.columns([3, 1])
 
@@ -222,6 +270,7 @@ else:
 
 
 st.caption(
-    "Prototype: Uses sample recipes and rule-based matching. "
-    "Allergy safety is not yet validated."
+    "Prototype: Recipes come from a recipe database and are chosen by an AI model. "
+    "Allergy checks use ingredient names only and are not guaranteed, "
+    "so always check labels."
 )

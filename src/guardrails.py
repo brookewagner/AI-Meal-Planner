@@ -1,16 +1,44 @@
-
 import re
 
 # Common allergen mappings
 ALLERGEN_MAP = {
-    "eggs": {"egg", "eggs"},
-    "dairy": {"milk", "cheese", "butter", "cream", "yogurt"},
-    "peanuts": {"peanut", "peanuts", "peanut butter"},
-    "tree nuts": {"almonds", "walnuts", "cashews", "pecans", "pistachios"},
-    "soy": {"soy", "soy sauce", "tofu", "edamame"},
-    "wheat": {"wheat", "flour", "bread", "pasta"},
-    "shellfish": {"shrimp", "crab", "lobster"},
-    "fish": {"fish", "salmon", "tuna", "cod"},
+    "eggs": {
+        "egg", "eggs", "mayonnaise", "mayo", "aioli", "meringue", "custard"
+    },
+    "dairy": {
+        "milk", "cheese", "butter", "cream", "yogurt", "yoghurt", "buttermilk",
+        "ghee", "whey", "casein", "kefir", "custard", "paneer", "parmesan",
+        "parmigiano", "reggiano", "pecorino", "romano", "mozzarella",
+        "cheddar", "ricotta", "mascarpone", "feta", "gruyere", "gouda",
+        "brie", "gorgonzola", "provolone", "halloumi", "fraiche"
+    },
+    "peanuts": {"peanut", "peanuts", "peanut butter", "groundnut"},
+    "tree nuts": {
+        "almonds", "walnuts", "cashews", "pecans", "pistachios", "hazelnut",
+        "macadamia", "pine nut", "brazil nut", "chestnut", "marzipan",
+        "praline", "nut"
+    },
+    "soy": {
+        "soy", "soy sauce", "tofu", "edamame", "soybean", "tempeh", "miso",
+        "tamari"
+    },
+    "wheat": {
+        "wheat", "flour", "bread", "pasta", "semolina", "couscous", "bulgur",
+        "farro", "breadcrumb", "panko", "cracker", "tortilla", "noodle",
+        "seitan", "spelt", "orzo", "penne", "spaghetti", "fettuccine",
+        "linguine", "macaroni", "lasagna", "orecchiette", "pappardelle",
+        "capellini", "dough", "pita", "gluten"
+    },
+    "shellfish": {
+        "shrimp", "crab", "lobster", "prawn", "crawfish", "crayfish",
+        "scallop", "clam", "mussel", "oyster", "squid", "calamari",
+        "shellfish"
+    },
+    "fish": {
+        "fish", "salmon", "tuna", "cod", "anchovy", "sardine", "trout",
+        "halibut", "tilapia", "mackerel", "haddock", "bass", "herring",
+        "catfish", "swordfish", "snapper", "worcestershire", "bonito"
+    },
     "sesame": {"sesame", "sesame oil", "tahini"},
     "mustard": {"mustard", "mustard seeds"}
 }
@@ -22,6 +50,34 @@ ALLERGEN_ALIASES = {
     "peanut": "peanuts",
     "nuts": "tree nuts"
 }
+
+
+# --- Word-based matching ----------------------------------------------------
+# The server's ingredient names are specific ("unsalted butter", "cheddar
+# cheese"), so exact-string matching would let allergens through. A term
+# matches an ingredient when every word of the term appears in the ingredient.
+# This errs on the side of excluding (e.g. "peanut butter" is flagged for
+# dairy), which is the safe direction for allergies.
+
+def _singular(word):
+    if len(word) > 3 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 3 and word.endswith("oes"):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def tokens(text):
+    """Lowercase, singularized words of a piece of text."""
+    return {_singular(w) for w in re.findall(r"[a-z]+", text.lower())}
+
+
+def contains_term(ingredient, term):
+    """True if every word of `term` appears in `ingredient`."""
+    term_tokens = tokens(term)
+    return bool(term_tokens) and term_tokens <= tokens(ingredient)
 
 
 # Check for prompt injection
@@ -46,10 +102,10 @@ def check_input(user_input):
 # Check recipe restrictions
 def check_restrictions(recipe, request):
 
-    ingredients = {
+    ingredients = [
         item.strip().lower()
         for item in recipe["ingredients"]
-    }
+    ]
 
     # Check diet
     if request.diet == "vegan":
@@ -79,12 +135,16 @@ def check_restrictions(recipe, request):
 
         restricted = ALLERGEN_MAP[allergen]
 
-        if ingredients & restricted:
+        if any(
+            contains_term(item, term)
+            for item in ingredients
+            for term in restricted
+        ):
             return False
 
     # Check disliked ingredients
     for dislike in request.dislikes:
-        if dislike.strip().lower() in ingredients:
+        if any(contains_term(item, dislike) for item in ingredients):
             return False
 
     return True

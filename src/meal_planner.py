@@ -1,17 +1,23 @@
 
-from src.recipe_search import load_recipes
+def add_meal(meal_plan, day, recipe):
+    """Add or replace the recipe for a day. `recipe` is a dict with id and name."""
 
-
-def add_meal(meal_plan, day, recipe_id):
-    """Add or replace a recipe for a specific day."""
-
-    meal_plan[day] = recipe_id
+    meal_plan[day] = {
+        "id": recipe["id"],
+        "name": recipe["name"],
+        "cook_time": recipe.get("cook_time"),
+        "ingredients": list(
+            recipe.get("ingredients")
+            or recipe.get("available", []) + recipe.get("missing", [])
+        ),
+        "missing": list(recipe.get("missing", [])),
+    }
 
     return meal_plan
 
 
 def remove_meal(meal_plan, day):
-    """Remove a recipe from a specific day."""
+    """Remove the recipe from a day."""
 
     if day in meal_plan:
         del meal_plan[day]
@@ -19,36 +25,23 @@ def remove_meal(meal_plan, day):
     return meal_plan
 
 
-def generate_grocery_list(meal_plan, pantry):
-    """Find ingredients missing from planned recipes."""
+def generate_grocery_list(meal_plan, pantry=None):
 
-    recipes = load_recipes()
-
-    recipe_lookup = {
-        recipe["id"]: recipe
-        for recipe in recipes
-    }
-
-    pantry_set = {
+    pantry_items = {
         item.strip().lower()
-        for item in pantry
+        for item in (pantry or [])
         if item.strip()
     }
 
-    missing_ingredients = set()
+    needed = set()
 
-    for recipe_id in meal_plan.values():
+    for recipe in meal_plan.values():
 
-        recipe = recipe_lookup.get(recipe_id)
-
-        if recipe is None:
-            continue
-
-        for ingredient in recipe["ingredients"]:
+        for ingredient in recipe.get("missing", []):
 
             ingredient = ingredient.strip().lower()
 
-            if ingredient not in pantry_set:
-                missing_ingredients.add(ingredient)
+            if ingredient and ingredient not in pantry_items:
+                needed.add(ingredient)
 
-    return sorted(missing_ingredients)
+    return sorted(needed)
