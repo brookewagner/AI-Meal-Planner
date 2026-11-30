@@ -17,15 +17,9 @@ def process_request(user_input):
             message="Please enter a meal request."
         )
 
-    # Check input safety
+    # Flag override attempts (restrictions are still enforced)
     if not check_input(user_input):
-        return MealResponse(
-            suggestions=[],
-            message=(
-                "Please enter a valid meal request. "
-                "Allergy and dietary restrictions cannot be ignored."
-            )
-        )
+        print("[guardrails] Override attempt detected; restrictions still enforced.")
 
     # Parse the request
     request = parse_request(user_input)
@@ -42,9 +36,19 @@ def process_request(user_input):
     candidates = retrieve_recipes(request)
 
     if not candidates:
+
+        message = "No available recipes match your requirements."
+
+        # Mention a specifically requested recipe
+        if request.requested_recipe:
+            message = (
+                f"Sorry, I can't suggest {request.requested_recipe}. "
+                "No similar recipe fits your ingredients and restrictions."
+            )
+
         return MealResponse(
             suggestions=[],
-            message="No available recipes match your requirements."
+            message=message
         )
 
     # Rank recipes using embeddings
