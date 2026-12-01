@@ -38,6 +38,7 @@ class RecipeClient:
         ping_interval: float = 8.0,
         timeout: float = 10.0,
         reconnect_delay: float = 2.0,
+        ping_timeout: float = 5.0,
     ) -> None:
         self.host = host
         self.port = port
@@ -47,6 +48,7 @@ class RecipeClient:
         self.key_file = keys_folder / key_file
         self.server_hostname = server_hostname
         self.ping_interval = ping_interval
+        self.ping_timeout = ping_timeout
         self.timeout = timeout
         self.reconnect_delay = reconnect_delay
         self._reader: Optional[asyncio.StreamReader] = None
@@ -422,27 +424,51 @@ class RecipeClient:
         return (time.monotonic() - start) * 1000.0
 
     async def _ping_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_ping = loop.time() + self.ping_interval
+        pong_deadline: Optional[float] = None
+
         while not self._stop_event.is_set():
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self.ping_interval)
-                return
-            except asyncio.TimeoutError:
-                pass
+                if pong_deadline is not None and loop.time() >= pong_deadline:
+                    raise asyncio.TimeoutError("Timed out waiting for a pong.")
 
-            try:
-                async with self._write_lock:
-                    if self._writer is None:
-                        raise ConnectionError("Not connected.")
-                    self._writer.write(self.PING_BYTE)
-                    await self._writer.drain()
-                pong = await asyncio.wait_for(self._pong_queue.get(), timeout=5.0)
+                wait_until = (
+                    next_ping
+                    if pong_deadline is None
+                    else min(next_ping, pong_deadline)
+                )
+                try:
+                    pong = await asyncio.wait_for(
+                        self._pong_queue.get(),
+                        timeout=max(0.0, wait_until - loop.time()),
+                    )
+                except asyncio.TimeoutError:
+                    if self._stop_event.is_set():
+                        return
+                    if pong_deadline is not None and loop.time() >= pong_deadline:
+                        raise
+                    if loop.time() >= next_ping:
+                        async with self._write_lock:
+                            if self._writer is None:
+                                raise ConnectionError("Not connected.")
+                            self._writer.write(self.PING_BYTE)
+                            await self._writer.drain()
+                        if pong_deadline is None:
+                            pong_deadline = loop.time() + self.ping_timeout
+                        next_ping = loop.time() + self.ping_interval
+                    continue
+
                 if pong != self.PONG_BYTE:
                     raise ValueError(f"Expected 0x0a pong, got {pong!r}")
+                pong_deadline = None
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
                 print(f"[AsyncHeartbeat] Ping failed ({exc}). Reconnecting...")
                 await self.reconnect()
+                pong_deadline = None
+                next_ping = loop.time() + self.ping_interval
 
     async def call_json(self, payload: Dict[str, Any], timeout: float = 10.0) -> Any:
         loop = asyncio.get_running_loop()
