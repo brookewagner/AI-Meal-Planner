@@ -29,12 +29,10 @@ CALL_TIMEOUT = 15
 # after another unless SERVER_PARALLEL=1 is set.
 PARALLEL = os.getenv("SERVER_PARALLEL") == "1"
 
-# RecipeClient pings every 8 s and drops the connection (failing every pending
-# request) if no pong arrives within 5 s. A slow search on the server delays the
-# pong, so a long search can kill the connection. Pinging far less often avoids this;
-# if the connection does go stale, the next request fails and a fresh one is made.
-PING_INTERVAL = float(os.getenv("RECIPE_PING_INTERVAL", "600"))
-# Searches by ingredient can take several seconds; the client's default limit is 10 s.
+# Pings run on the dedicated event-loop thread, even while _submit blocks its caller.
+# Keep them at least twice as frequent as the server's 16-second idle limit.
+PING_INTERVAL = min(float(os.getenv("RECIPE_PING_INTERVAL", "8")), 8.0)
+# Searches by ingredient can take several seconds; allow up to 30 s for them.
 SEARCH_TIMEOUT = 30
 COOLDOWN_SECONDS = float(os.getenv("RECIPE_SERVER_COOLDOWN", "30"))
 
@@ -60,6 +58,7 @@ class SyncRecipeClient:
             cert_file=str(keys / "client.pem"),
             key_file=str(keys / "client.key"),
             ping_interval=PING_INTERVAL,
+            ping_timeout=SEARCH_TIMEOUT + 5,
             reconnect_delay=2.0,
         )
 
