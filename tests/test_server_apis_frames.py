@@ -105,3 +105,79 @@ def test_manual_ping_does_not_consume_heartbeat_pong() -> None:
             await asyncio.gather(heartbeat, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_heartbeat_failure_fails_pending_requests_before_reconnect() -> None:
+    async def run() -> None:
+        client = RecipeClient(ping_interval=0, ping_timeout=0.01)
+        future = asyncio.get_running_loop().create_future()
+        client._pending[31] = future
+
+        class FakeWriter:
+            def is_closing(self) -> bool:
+                return False
+
+            def write(self, data: bytes) -> None:
+                assert data == client.PING_BYTE
+
+            async def drain(self) -> None:
+                return None
+
+        client._writer = FakeWriter()
+        reconnect_generations = []
+
+        async def fake_reconnect(expected_generation=None) -> None:
+            reconnect_generations.append(expected_generation)
+            client._stop_event.set()
+
+        client.reconnect = fake_reconnect
+        await client._ping_loop()
+
+        assert future.done()
+        try:
+            future.result()
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("Pending request was not failed on heartbeat timeout")
+        assert reconnect_generations == [client._connection_generation]
+
+    asyncio.run(run())
+
+
+def test_json_response_without_id_does_not_drop_reader_connection() -> None:
+    async def run() -> None:
+        client = RecipeClient()
+        future = asyncio.get_running_loop().create_future()
+        client._pending[41] = future
+        incoming = bytearray(_json_frame({"error": "missing id"}))
+
+        client._process_incoming_frames(incoming)
+
+        assert incoming == b""
+        assert not future.done()
+        future.cancel()
+
+    asyncio.run(run())
+
+
+def test_stale_reconnect_request_does_not_replace_new_transport() -> None:
+    async def run() -> None:
+        client = RecipeClient()
+        reader = object()
+
+        class FakeWriter:
+            pass
+
+        writer = FakeWriter()
+        client._reader = reader
+        client._writer = writer
+        client._connection_generation = 2
+
+        await client.reconnect(expected_generation=1)
+
+        assert client._reader is reader
+        assert client._writer is writer
+        assert client._connection_generation == 2
+
+    asyncio.run(run())

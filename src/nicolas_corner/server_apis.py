@@ -56,20 +56,19 @@ class RecipeClient:
         self._next_id: int = 1
         self._pending: Dict[int, asyncio.Future[Any]] = {}
         self._pong_queue: asyncio.Queue[bytes] = asyncio.Queue()
-        self._pending: Dict[int, asyncio.Future[Any]] = {}
         self._pending_images: Dict[int, asyncio.Future[bytes]] = {}
 
         self._write_lock = asyncio.Lock()
         self._ping_lock = asyncio.Lock()
         self._reconnect_lock = asyncio.Lock()
+        self._connection_generation = 0
         self._stop_event = asyncio.Event()
         self._tasks: List[asyncio.Task[Any]] = []
         self._reader_task: Optional[asyncio.Task[Any]] = None
         self._ping_task: Optional[asyncio.Task[Any]] = None
-        self._tasks: List[asyncio.Task[Any]] = []
 
 
-    async def __aenter__(self) -> "AsyncRecipeClient":
+    async def __aenter__(self) -> "RecipeClient":
         await self.connect()
         return self
 
@@ -134,9 +133,15 @@ class RecipeClient:
         return gzip.decompress(data) if data.startswith(self.GZIP_MAGIC) else data
 
     async def _close_transport(self) -> None:
-        writer = self._writer
-        self._writer = None
-        self._reader = None
+        async with self._write_lock:
+            writer = self._writer
+            self._writer = None
+            self._reader = None
+        while not self._pong_queue.empty():
+            try:
+                self._pong_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
         if writer is not None:
             writer.close()
             try:
@@ -169,7 +174,9 @@ class RecipeClient:
             attempt += 1
             try:
                 reader, writer = await self._open_transport()
-                self._reader, self._writer = reader, writer
+                async with self._write_lock:
+                    self._reader, self._writer = reader, writer
+                    self._connection_generation += 1
                 break
             except Exception as exc:
                 print(
@@ -187,13 +194,19 @@ class RecipeClient:
             self._ping_task = asyncio.create_task(self._ping_loop(), name="AsyncPingLoop")
             self._tasks = [self._reader_task, self._ping_task]
 
-    async def reconnect(self) -> None:
+    async def reconnect(self, expected_generation: Optional[int] = None) -> None:
         if self._stop_event.is_set():
             return
 
         async with self._reconnect_lock:
             if self._stop_event.is_set():
                 return
+            if (
+                expected_generation is not None
+                and expected_generation != self._connection_generation
+            ):
+                return
+            self._fail_pending(ConnectionError("Connection reset; reconnecting."))
 
             attempt = 0
             while not self._stop_event.is_set():
@@ -202,6 +215,7 @@ class RecipeClient:
                     reader, writer = await self._open_transport()
                     async with self._write_lock:
                         self._reader, self._writer = reader, writer
+                        self._connection_generation += 1
                     print(f"[AsyncReconnect] Reconnected on attempt {attempt}.")
                     return
                 except Exception as exc:
@@ -243,7 +257,8 @@ class RecipeClient:
             result = payload
 
         if req_id is None:
-            raise ValueError("JSON response is missing its request ID")
+            print("[AsyncReader] Ignoring JSON response without a request ID.")
+            return
 
         fut = self._pending.pop(req_id, None)
         if fut is not None and not fut.done():
@@ -307,11 +322,18 @@ class RecipeClient:
             if reader is None:
                 await asyncio.sleep(0.05)
                 continue
+            generation = self._connection_generation
 
             try:
                 chunk = await reader.read(65536)
                 if not chunk:
                     raise ConnectionError("Server closed connection.")
+                if (
+                    reader is not self._reader
+                    or generation != self._connection_generation
+                ):
+                    raw_buf.clear()
+                    continue
 
                 raw_buf.extend(chunk)
                 self._process_incoming_frames(raw_buf)
@@ -323,9 +345,14 @@ class RecipeClient:
                 traceback.print_exc()
                 if self._stop_event.is_set():
                     break
+                if (
+                    reader is not self._reader
+                    or generation != self._connection_generation
+                ):
+                    continue
                 print(f"[AsyncReader] Connection dropped ({type(exc).__name__}: {exc!r}). Reconnecting...")
                 self._fail_pending(exc)
-                await self.reconnect()
+                await self.reconnect(expected_generation=generation)
 
     async def ping_once(self, timeout: float = 5.0) -> float:
         """Send uncompressed 0x09 and expect uncompressed 0x0a back."""
@@ -350,6 +377,7 @@ class RecipeClient:
         loop = asyncio.get_running_loop()
         next_ping = loop.time() + self.ping_interval
         while not self._stop_event.is_set():
+            generation = self._connection_generation
             try:
                 await asyncio.sleep(max(0.0, next_ping - loop.time()))
                 if self._stop_event.is_set():
@@ -358,8 +386,9 @@ class RecipeClient:
                 async with self._ping_lock:
                     if self._stop_event.is_set():
                         return
+                    generation = self._connection_generation
                     async with self._write_lock:
-                        if self._writer is None:
+                        if self._writer is None or self._writer.is_closing():
                             raise ConnectionError("Not connected.")
                         self._writer.write(self.PING_BYTE)
                         await self._writer.drain()
@@ -373,8 +402,15 @@ class RecipeClient:
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
-                print(f"[AsyncHeartbeat] Ping failed ({exc}). Reconnecting...")
-                await self.reconnect()
+                if generation != self._connection_generation:
+                    next_ping = loop.time() + self.ping_interval
+                    continue
+                print(
+                    f"[AsyncHeartbeat] Ping failed "
+                    f"({type(exc).__name__}: {exc}). Reconnecting..."
+                )
+                self._fail_pending(exc)
+                await self.reconnect(expected_generation=generation)
                 next_ping = loop.time() + self.ping_interval
 
     async def call_json(self, payload: Dict[str, Any], timeout: float = 10.0) -> Any:
@@ -388,7 +424,7 @@ class RecipeClient:
 
         try:
             async with self._write_lock:
-                if self._writer is None:
+                if self._writer is None or self._writer.is_closing():
                     raise ConnectionError("Not connected.")
                 self._writer.write(json.dumps(msg).encode("utf-8"))
                 await self._writer.drain()

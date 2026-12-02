@@ -206,7 +206,7 @@ if __name__ == "__main__":
                 port=PORT,
                 ping_interval=8.0,
                 reconnect_delay=2.0,
-                wait_for_auto_ping=True,
+                wait_for_auto_ping=False,
             )
         )
     except KeyboardInterrupt:
