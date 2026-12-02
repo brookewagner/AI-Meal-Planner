@@ -14,51 +14,27 @@ async def test_async_ping_pong(
     """Test manual 0x09 -> 0x0a ping and optional background heartbeat."""
     print("\n--- Testing Async Ping / Pong ---")
 
-    # Drain any stale/background pongs before sending the manual ping
-    while not client._pong_queue.empty():
-        try:
-            client._pong_queue.get_nowait()
-        except asyncio.QueueEmpty:
-            break
-
-    async with client._write_lock:
-        if client._writer is None or client._writer.is_closing():
-            raise RuntimeError("Client is not connected.")
-        print(
-            "[PROBE pre-ping]",
-            "reader_task_done=", getattr(client, "_reader_task", None) is None or client._reader_task.done(),
-            "reader_task_exc=", client._reader_task.exception() if getattr(client, "_reader_task", None) and client._reader_task.done() and not client._reader_task.cancelled() else None,
-            "writer_closing=", client._writer.is_closing() if client._writer else None,
-            "pong_q_id=", id(client._pong_queue),
-            "pong_q_size=", client._pong_queue.qsize(),
-        )
-        client._writer.write(client.PING_BYTE)
-        await client._writer.drain()
-
-    pong = await asyncio.wait_for(client._pong_queue.get(), timeout=5.0)
-    assert pong == client.PONG_BYTE, f"Expected 0x0a pong, got {pong!r}"
-    print("[PASS] Manual ping sent 0x09 and received 0x0a.")
+    latency_ms = await client.ping_once()
+    print(f"[PASS] Manual ping received a pong in {latency_ms:.1f} ms.")
 
     if wait_for_auto_ping:
-        wait_seconds = client.ping_interval + 1.0
+        writer_before_heartbeat = client._writer
+        wait_seconds = client.ping_interval + client.ping_timeout + 0.1
         print(f"[INFO] Waiting {wait_seconds:.1f}s to observe automatic background heartbeat...")
         await asyncio.sleep(wait_seconds)
 
-        while not client._pong_queue.empty():
-            try:
-                client._pong_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
+        if client._writer is None or client._writer.is_closing():
+            raise RuntimeError("Client disconnected during heartbeat window.")
+        if client._writer is not writer_before_heartbeat:
+            raise RuntimeError("Client reconnected during the automatic heartbeat.")
+        if client._ping_task is None or client._ping_task.done():
+            raise RuntimeError("Automatic heartbeat task stopped unexpectedly.")
 
-        async with client._write_lock:
-            if client._writer is None or client._writer.is_closing():
-                raise RuntimeError("Client disconnected during heartbeat window.")
-            client._writer.write(client.PING_BYTE)
-            await client._writer.drain()
-
-        post_pong = await asyncio.wait_for(client._pong_queue.get(), timeout=5.0)
-        assert post_pong == client.PONG_BYTE, f"Expected 0x0a pong, got {post_pong!r}"
-        print("[PASS] Connection stayed alive across automatic heartbeat cycle.")
+        latency_ms = await client.ping_once()
+        print(
+            "[PASS] Connection stayed alive across automatic heartbeat cycle "
+            f"(follow-up ping {latency_ms:.1f} ms)."
+        )
 
 async def query_all_ways_async(client: RecipeClient) -> Dict[str, Any]:
     """
@@ -230,7 +206,7 @@ if __name__ == "__main__":
                 port=PORT,
                 ping_interval=8.0,
                 reconnect_delay=2.0,
-                wait_for_auto_ping=False,
+                wait_for_auto_ping=True,
             )
         )
     except KeyboardInterrupt:

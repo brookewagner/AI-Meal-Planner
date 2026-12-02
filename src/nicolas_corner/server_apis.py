@@ -4,10 +4,10 @@ import json
 from pathlib import Path
 import ssl
 import asyncio
-import json
 import struct
 import time
 import traceback
+import zlib
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 
@@ -60,6 +60,7 @@ class RecipeClient:
         self._pending_images: Dict[int, asyncio.Future[bytes]] = {}
 
         self._write_lock = asyncio.Lock()
+        self._ping_lock = asyncio.Lock()
         self._reconnect_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._tasks: List[asyncio.Task[Any]] = []
@@ -241,25 +242,65 @@ class RecipeClient:
             req_id = None
             result = payload
 
-        if req_id is not None and req_id in self._pending:
-            fut = self._pending.pop(req_id, None)
-            if fut is not None and not fut.done():
-                fut.set_result(result)
-        elif len(self._pending) == 1:
-            only_id, only_fut = next(iter(self._pending.items()))
-            if not only_fut.done():
-                self._pending.pop(only_id, None)
-                only_fut.set_result(result)
+        if req_id is None:
+            raise ValueError("JSON response is missing its request ID")
+
+        fut = self._pending.pop(req_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(result)
+
+    def _process_incoming_frames(self, raw_buf: bytearray) -> None:
+        while raw_buf:
+            frame_type = raw_buf[0]
+
+            if frame_type == self.PONG_BYTE[0]:
+                del raw_buf[:1]
+                self._pong_queue.put_nowait(self.PONG_BYTE)
+                continue
+
+            if frame_type == self.IMAGE_FRAME_BYTE[0]:
+                if len(raw_buf) < 9:
+                    return
+
+                req_id, compressed_size = struct.unpack(">II", raw_buf[1:9])
+                if compressed_size > 20 * 1024 * 1024:
+                    raise ValueError(
+                        f"Invalid image frame size {compressed_size} for request {req_id}"
+                    )
+
+                frame_size = 9 + compressed_size
+                if len(raw_buf) < frame_size:
+                    return
+
+                image_bytes = self._decompress_gzip_bytes(bytes(raw_buf[9:frame_size]))
+                del raw_buf[:frame_size]
+
+                fut = self._pending_images.pop(req_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(image_bytes)
+                continue
+
+            if raw_buf[0:1] == self.GZIP_MAGIC[:1]:
+                if len(raw_buf) < 2:
+                    return
+                if raw_buf[:2] != self.GZIP_MAGIC:
+                    raise ValueError("Invalid compressed JSON frame header")
+
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                payload_bytes = decompressor.decompress(raw_buf)
+                if not decompressor.eof:
+                    return
+
+                consumed = len(raw_buf) - len(decompressor.unused_data)
+                del raw_buf[:consumed]
+                payload = json.loads(payload_bytes.decode("utf-8"))
+                self._dispatch_json_payload(payload)
+                continue
+
+            raise ValueError(f"Unknown server frame type: 0x{frame_type:02x}")
 
     async def _reader_loop(self) -> None:
-        decoder = json.JSONDecoder()
         raw_buf = bytearray()
-        text_buf = ""
-        image_marker = (
-            self.IMAGE_FRAME_BYTE
-            if isinstance(self.IMAGE_FRAME_BYTE, (bytes, bytearray))
-            else bytes([self.IMAGE_FRAME_BYTE])
-        )
 
         while not self._stop_event.is_set():
             reader = self._reader
@@ -272,131 +313,13 @@ class RecipeClient:
                 if not chunk:
                     raise ConnectionError("Server closed connection.")
 
-                if not text_buf.strip():
-                    text_buf = ""
-
-                # Route standalone 0x0a pong bytes when no partial frame/text is buffered
-                pos = 0
-                while pos < len(chunk):
-                    if chunk[pos : pos + 1] == self.PONG_BYTE and not raw_buf and not text_buf:
-                        await self._pong_queue.put(self.PONG_BYTE)
-                        pos += 1
-                        continue
-                    raw_buf.extend(chunk[pos:])
-                    break
-
-                while raw_buf:
-                    # 1. Binary 0x02 image frame: [0x02][u32 id][u32 size][gzip_bytes]
-                    if raw_buf[0:1] == image_marker:
-                        if len(raw_buf) < 9:
-                            break
-
-                        resp_req_id, compressed_size = struct.unpack(">II", bytes(raw_buf[1:9]))
-                        if compressed_size > 20 * 1024 * 1024:
-                            raise ValueError(
-                                f"Invalid 0x02 image compressed_size={compressed_size} for id={resp_req_id}"
-                            )
-
-                        total_frame_len = 9 + compressed_size
-                        if len(raw_buf) < total_frame_len:
-                            break
-
-                        compressed_bytes = bytes(raw_buf[9:total_frame_len])
-                        del raw_buf[:total_frame_len]
-
-                        image_bytes = self._decompress_gzip_bytes(compressed_bytes)
-                        fut = self._pending_images.pop(resp_req_id, None)
-                        if fut is not None and not fut.done():
-                            fut.set_result(image_bytes)
-                        continue
-
-                    # 2. Stop before any subsequent 0x02 frame marker
-                    next_img_idx = raw_buf.find(image_marker, 1)
-                    slice_end = next_img_idx if next_img_idx != -1 else len(raw_buf)
-                    buf_bytes = bytes(raw_buf[:slice_end])
-                    if not buf_bytes:
-                        break
-
-                    while raw_buf:
-                        # 1. Binary 0x02 image frame: [0x02][u32 id][u32 size][gzip_bytes]
-                        if raw_buf[0:1] == image_marker:
-                            if len(raw_buf) < 9:
-                                break
-
-                            resp_req_id, compressed_size = struct.unpack(">II", bytes(raw_buf[1:9]))
-                            if compressed_size > 20 * 1024 * 1024:
-                                raise ValueError(
-                                    f"Invalid 0x02 image compressed_size={compressed_size} for id={resp_req_id}"
-                                )
-
-                            total_frame_len = 9 + compressed_size
-                            if len(raw_buf) < total_frame_len:
-                                break
-
-                            compressed_bytes = bytes(raw_buf[9:total_frame_len])
-                            del raw_buf[:total_frame_len]
-
-                            image_bytes = self._decompress_gzip_bytes(compressed_bytes)
-                            fut = self._pending_images.pop(resp_req_id, None)
-                            if fut is not None and not fut.done():
-                                fut.set_result(image_bytes)
-                            continue
-
-                        # 2. Gzip-compressed stream (do NOT search for 0x02 inside compressed bytes)
-                        if raw_buf[:2] == self.GZIP_MAGIC:
-                            buf_bytes = bytes(raw_buf)
-                            bio = io.BytesIO(buf_bytes)
-                            try:
-                                with gzip.GzipFile(fileobj=bio, mode="rb") as gz:
-                                    out = gz.read()
-                                consumed = bio.tell()
-                            except (gzip.BadGzipFile, EOFError, OSError):
-                                # Incomplete gzip frame; wait for more bytes on next read
-                                break
-
-                            del raw_buf[:consumed]
-
-                            if out.startswith(b"\xff\xd8") or out.startswith(b"\x89PNG\r\n\x1a\n"):
-                                for req_id, fut in list(self._pending_images.items()):
-                                    if not fut.done():
-                                        self._pending_images.pop(req_id, None)
-                                        fut.set_result(out)
-                                        break
-                                continue
-
-                            text_buf += out.decode("utf-8", errors="replace")
-                            continue
-
-                    # 3. Plain UTF-8 / JSON text (stop before a leading 0x02 if one appears later)
-                    next_img_idx = raw_buf.find(image_marker, 1)
-                    slice_end = next_img_idx if next_img_idx != -1 else len(raw_buf)
-                    try:
-                        decoded_text = bytes(raw_buf[:slice_end]).decode("utf-8")
-                        del raw_buf[:slice_end]
-                        text_buf += decoded_text
-                    except UnicodeDecodeError:
-                        break
-
-                # 5. Decode and dispatch all complete JSON objects
-                while text_buf:
-                    stripped = text_buf.lstrip()
-                    if not stripped:
-                        text_buf = ""
-                        break
-                    try:
-                        payload, end_idx = decoder.raw_decode(stripped)
-                    except json.JSONDecodeError:
-                        text_buf = stripped
-                        break
-
-                    text_buf = stripped[end_idx:]
-                    self._dispatch_json_payload(payload)
+                raw_buf.extend(chunk)
+                self._process_incoming_frames(raw_buf)
 
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 raw_buf.clear()
-                text_buf = ""
                 traceback.print_exc()
                 if self._stop_event.is_set():
                     break
@@ -404,70 +327,54 @@ class RecipeClient:
                 self._fail_pending(exc)
                 await self.reconnect()
 
-    async def ping_once(self, timeout: float = 5.0) -> bool:
+    async def ping_once(self, timeout: float = 5.0) -> float:
         """Send uncompressed 0x09 and expect uncompressed 0x0a back."""
-        # Drain any stale pongs BEFORE sending 0x09
-        while not self._pong_queue.empty():
-            try:
-                self._pong_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
+        async with self._ping_lock:
+            while not self._pong_queue.empty():
+                try:
+                    self._pong_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
 
-        start = time.monotonic()
-        async with self._write_lock:
-            if self._writer is None or self._writer.is_closing():
-                raise ConnectionError("Writer is not connected.")
-            self._writer.write(b"\x09")
-            await self._writer.drain()
+            start = time.monotonic()
+            async with self._write_lock:
+                if self._writer is None or self._writer.is_closing():
+                    raise ConnectionError("Writer is not connected.")
+                self._writer.write(self.PING_BYTE)
+                await self._writer.drain()
 
-        await asyncio.wait_for(self._pong_queue.get(), timeout=timeout)
-        return (time.monotonic() - start) * 1000.0
+            await asyncio.wait_for(self._pong_queue.get(), timeout=timeout)
+            return (time.monotonic() - start) * 1000.0
 
     async def _ping_loop(self) -> None:
         loop = asyncio.get_running_loop()
         next_ping = loop.time() + self.ping_interval
-        pong_deadline: Optional[float] = None
-
         while not self._stop_event.is_set():
             try:
-                if pong_deadline is not None and loop.time() >= pong_deadline:
-                    raise asyncio.TimeoutError("Timed out waiting for a pong.")
+                await asyncio.sleep(max(0.0, next_ping - loop.time()))
+                if self._stop_event.is_set():
+                    return
 
-                wait_until = (
-                    next_ping
-                    if pong_deadline is None
-                    else min(next_ping, pong_deadline)
-                )
-                try:
-                    pong = await asyncio.wait_for(
-                        self._pong_queue.get(),
-                        timeout=max(0.0, wait_until - loop.time()),
-                    )
-                except asyncio.TimeoutError:
+                async with self._ping_lock:
                     if self._stop_event.is_set():
                         return
-                    if pong_deadline is not None and loop.time() >= pong_deadline:
-                        raise
-                    if loop.time() >= next_ping:
-                        async with self._write_lock:
-                            if self._writer is None:
-                                raise ConnectionError("Not connected.")
-                            self._writer.write(self.PING_BYTE)
-                            await self._writer.drain()
-                        if pong_deadline is None:
-                            pong_deadline = loop.time() + self.ping_timeout
-                        next_ping = loop.time() + self.ping_interval
-                    continue
+                    async with self._write_lock:
+                        if self._writer is None:
+                            raise ConnectionError("Not connected.")
+                        self._writer.write(self.PING_BYTE)
+                        await self._writer.drain()
 
-                if pong != self.PONG_BYTE:
-                    raise ValueError(f"Expected 0x0a pong, got {pong!r}")
-                pong_deadline = None
+                    await asyncio.wait_for(
+                        self._pong_queue.get(),
+                        timeout=self.ping_timeout,
+                    )
+
+                next_ping = loop.time() + self.ping_interval
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
                 print(f"[AsyncHeartbeat] Ping failed ({exc}). Reconnecting...")
                 await self.reconnect()
-                pong_deadline = None
                 next_ping = loop.time() + self.ping_interval
 
     async def call_json(self, payload: Dict[str, Any], timeout: float = 10.0) -> Any:
