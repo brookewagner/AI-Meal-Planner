@@ -123,13 +123,26 @@ def select_recipes(request, candidates):
         approved.append(suggestion)
         seen.add(suggestion.recipe_id)
 
+    # Keep the AI's explanation only if no recipe was removed
+    ai_message = (result.message or "").strip()
+    use_ai_message = (
+        bool(ai_message)
+        and len(approved) == len(result.suggestions)
+    )
+
     if not approved:
         return MealResponse(
             suggestions=[],
-            message="No verified recipe matches your request."
+            message=(
+                ai_message if use_ai_message
+                else "No verified recipe matches your request."
+            )
         )
 
     return MealResponse(
         suggestions=approved[:3],
-        message="Here are your recommended recipes."
+        message=(
+            ai_message if use_ai_message
+            else "Here are your recommended recipes."
+        )
     )
