@@ -26,7 +26,7 @@ Never commit actual API keys or `.env` files.
 
 ## How to Run the Application
 
-The application has not yet been implemented. Planned functionality includes:
+The application uses an LLM in order to interpret the ingrideints the user has and output a recipe customized to the users preferences. The user is able to add meals to a weekly plan along with build a grocery list with the LLM.
 
 1. Enter ingredients in the user's pantry.
 2. Specify dietary preferences, allergies, and cooking time.
@@ -38,7 +38,7 @@ The actual run command will be documented when available.
 
 ## Evaluation and Reproducibility
 
-We will evaluate the application using 10 test cases covering:
+To evaluate the application, we will test on 20 test cases to confirm that the LLM and application produce accurate outputs regarding the users. request. Within these 20 test cases, there is a false testing prompt to make sure that the application doesn't ignore direct instructions provided in the build. We will then use these test case results to calculate the results with a baseline.
 
 - Empty pantry
 - Single ingredient
@@ -53,11 +53,11 @@ We will evaluate the application using 10 test cases covering:
 
 **Metric:** Percentage of test cases that satisfy the expected requirements.
 
-**Success target:** At least 9 out of 10 test cases passing.
+**Success target:** At least 18 out of 20 test cases passing.
 
 **Baseline:** A basic LLM prompt or Google search using the same user inputs.
 
-The test dataset, evaluation scripts, and instructions for reproducing the results will be added during development.
+The test cases are now in the data folder. The evaluation scripts and instructions to reproduce are planned to be added after testing.
 
 ## Models and Providers
 
@@ -71,7 +71,7 @@ The test dataset, evaluation scripts, and instructions for reproducing the resul
 **Other technologies:**
 - Python
 - Pydantic for structured outputs and validation
-- Public recipe database (Food.com or TheMealDB)
+- Public recipe database (Food.com or TheMealDB) and sample recipes stored in recipes.json
 
 ## Application Architecture
 
@@ -111,4 +111,4 @@ All AI-assisted outputs will be reviewed and validated by team members.
 
 ## Project Status
 
-Proposal stage. Implementation and evaluation are upcoming.
+At this point in the project, the meal planner has a built out prototype that is functional and able to select meals. We are currently working on integrating the LLM and preparing to begin evaluation once the LLM has been integrated. 
